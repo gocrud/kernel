@@ -1,7 +1,8 @@
 package kernel
 
 import (
-	"log/slog"
+	"errors"
+	"fmt"
 	"reflect"
 )
 
@@ -17,6 +18,8 @@ type BindSpec struct {
 	Reloadable bool
 	// OnReloadError receives reload failures (the previous value is kept).
 	OnReloadError func(error)
+	// Strict makes source keys that no field of T binds to a build error.
+	Strict bool
 }
 
 // ConfigOption customizes an AppBuilder.Config[T] binding. Any package can implement it;
@@ -34,6 +37,20 @@ type DefaultsApplier interface {
 	ApplyDefaults(target any) // target is *T of the binding's T
 }
 
+// Normalizer is an optional interface implemented by options that normalize the
+// bound value, such as config.WithNormalize. Normalize receives *T after every
+// source has been merged and bound, in option registration order.
+type Normalizer interface {
+	Normalize(target any) error // target is *T of the binding's T
+}
+
+// Validator is an optional interface implemented by options that validate the
+// bound value, such as config.WithValidate. Validate runs after all normalizers,
+// in option registration order.
+type Validator interface {
+	Validate(target any) error // target is *T of the binding's T
+}
+
 // configBinding is the frozen description of one AppBuilder.Config call.
 type configBinding struct {
 	section  string
@@ -45,8 +62,10 @@ type configBinding struct {
 	sources       []Source
 	filePaths     []string
 	reloadable    bool
+	strict        bool
 	onReloadError func(error)
-	logger        *slog.Logger
+	normalizers   []func(any) error
+	validators    []func(any) error
 
 	// The typed closures below are created in the generic Config/LoadConfig context.
 	buildOpts    func() (any, error) // returns *Config[T]
@@ -56,21 +75,25 @@ type configBinding struct {
 	monSet       func(v any)         // mon.(*ConfigMonitor[T]).Set(v.(T))
 }
 
-func newConfigBinding[T any](b *AppBuilder, section string, opts []ConfigOption) *configBinding {
+func newConfigBinding[T any](section string, opts []ConfigOption) *configBinding {
 	t := reflect.TypeFor[T]()
 	spec := &BindSpec{}
 	var appliers []DefaultsApplier
+	var normalizers []func(any) error
+	var validators []func(any) error
 	for _, o := range opts {
 		o.Apply(spec)
 		if d, ok := o.(DefaultsApplier); ok {
 			appliers = append(appliers, d)
 		}
+		if n, ok := o.(Normalizer); ok {
+			normalizers = append(normalizers, n.Normalize)
+		}
+		if v, ok := o.(Validator); ok {
+			validators = append(validators, v.Validate)
+		}
 	}
 
-	logger := slog.Default()
-	if b != nil {
-		logger = b.loggerOrDefault()
-	}
 	cb := &configBinding{
 		section:       section,
 		t:             t,
@@ -80,8 +103,10 @@ func newConfigBinding[T any](b *AppBuilder, section string, opts []ConfigOption)
 		sources:       spec.Sources,
 		filePaths:     spec.FilePaths,
 		reloadable:    spec.Reloadable,
+		strict:        spec.Strict,
 		onReloadError: spec.OnReloadError,
-		logger:        logger,
+		normalizers:   normalizers,
+		validators:    validators,
 	}
 	cb.buildValue = func() (any, error) {
 		v, err := buildBoundValue[T](cb)
@@ -136,14 +161,14 @@ func adaptDefaultAppliers(appliers []DefaultsApplier) []func(any) {
 // *Config[T]. With the WithReloadable option (see kernel/config) it additionally
 // registers a Singleton *ConfigMonitor[T] that automatically receives updates.
 func (b *AppBuilder) Config[T any](section string, opts ...ConfigOption) *AppBuilder {
-	b.configBindings = append(b.configBindings, newConfigBinding[T](b, section, opts))
+	b.configBindings = append(b.configBindings, newConfigBinding[T](section, opts))
 	return b
 }
 
 // LoadConfig loads and binds T once, outside of DI; it is the standalone
 // counterpart of AppBuilder.Config. WithReloadable is ignored.
 func LoadConfig[T any](section string, opts ...ConfigOption) (*T, error) {
-	cb := newConfigBinding[T](nil, section, opts)
+	cb := newConfigBinding[T](section, opts)
 	v, err := buildBoundValue[T](cb)
 	if err != nil {
 		return nil, err
@@ -153,13 +178,15 @@ func LoadConfig[T any](section string, opts ...ConfigOption) (*T, error) {
 
 // buildBoundValue computes the bound T: defaults are applied to a zero value,
 // then every source is merged in order and the section is bound onto the
-// defaulted value (keys absent from all sources keep their defaults).
+// defaulted value (keys absent from all sources keep their defaults). The
+// normalize hooks run next, then the validate hooks.
 func buildBoundValue[T any](cb *configBinding) (T, error) {
 	var zero T
 	v := reflect.New(cb.t).Elem()
 	for _, fn := range cb.defaults {
 		fn(v.Addr().Interface())
 	}
+	label := cb.sectionLabel()
 
 	merged := make(map[string]any)
 	for _, s := range cb.sources {
@@ -170,15 +197,53 @@ func buildBoundValue[T any](cb *configBinding) (T, error) {
 		mergeInto(merged, flatten(m))
 	}
 
-	raw, ok := sectionValue(merged, cb.section)
-	if !ok {
-		return v.Interface().(T), nil // no values for this section: defaults only
+	if raw, ok := sectionValue(merged, cb.section); ok {
+		if m, isMap := raw.(map[string]any); isMap {
+			nested := nest(m)
+			if err := fillValue(v, nested, label); err != nil {
+				return zero, &ConfigError{Source: "section " + label, Err: err}
+			}
+			if cb.strict {
+				if err := checkUnboundKeys(cb.t, nested, label); err != nil {
+					return zero, err
+				}
+			}
+		} else if err := fillValue(v, raw, label); err != nil {
+			return zero, &ConfigError{Source: "section " + label, Err: err}
+		}
 	}
-	if m, isMap := raw.(map[string]any); isMap {
-		raw = nest(m)
+
+	target := v.Addr().Interface()
+	for _, fn := range cb.normalizers {
+		if err := fn(target); err != nil {
+			return zero, &ConfigError{Source: "normalize " + label, Err: err}
+		}
 	}
-	if err := fillValue(v, raw, cb.section); err != nil {
-		return zero, &ConfigError{Source: "section " + cb.section, Err: err}
+	for _, fn := range cb.validators {
+		if err := fn(target); err != nil {
+			return zero, &ConfigError{Source: "validate " + label, Err: err}
+		}
 	}
 	return v.Interface().(T), nil
+}
+
+// sectionLabel is the human name of the bound section used in error messages.
+func (cb *configBinding) sectionLabel() string {
+	if cb.section == "" {
+		return "(root)"
+	}
+	return cb.section
+}
+
+// checkUnboundKeys reports every source key that no field of t binds to.
+func checkUnboundKeys(t reflect.Type, m map[string]any, label string) error {
+	keys := unboundKeys(t, m, label)
+	if len(keys) == 0 {
+		return nil
+	}
+	errs := make([]error, len(keys))
+	for i, k := range keys {
+		errs[i] = fmt.Errorf("unknown key %q", k)
+	}
+	return &ConfigError{Source: "section " + label, Err: errors.Join(errs...)}
 }

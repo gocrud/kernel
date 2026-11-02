@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -524,14 +525,14 @@ func TestConfigStaticYAML(t *testing.T) {
 }
 
 func TestConfigPrecedence(t *testing.T) {
-	path := writeTemp(t, "app.yaml", "app:\n  port: 2000\n")
+	path := writeTemp(t, "app.yaml", "port: 2000\n")
 	t.Setenv("APP_PORT", "6000")
 
 	b := kernel.New()
-	b.Config[AppConfig]("app",
+	b.Config[AppConfig]("",
 		config.WithDefaults(func(c *AppConfig) { c.Port = 1000; c.Host = "default-host" }),
 		config.WithFile(path),
-		config.WithMap(map[string]any{"app.port": 4000}),
+		config.WithMap(map[string]any{"port": 4000}),
 		config.WithEnv("APP_"),
 	)
 
@@ -740,3 +741,297 @@ func TestLoggerAutoRegistered(t *testing.T) {
 }
 
 type slogLogger = slog.Logger
+
+// ---------- config sources: env / flags / optional files ----------
+
+type nestedConfig struct {
+	Server struct {
+		Port        int      `config:"port"`
+		CORSOrigins []string `config:"cors_origins"`
+	} `config:"server"`
+}
+
+func TestConfigEnvPrefixStripped(t *testing.T) {
+	// The prefix only selects variables; "__" escapes a literal underscore, so
+	// AIX_SERVER_CORS__ORIGINS feeds the cors_origins field.
+	t.Setenv("AIX_SERVER_PORT", "9999")
+	t.Setenv("AIX_SERVER_CORS__ORIGINS", "http://a,http://b")
+
+	cfg, err := kernel.LoadConfig[nestedConfig]("", config.WithEnv("AIX_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.Port != 9999 {
+		t.Fatalf("expected AIX_SERVER_PORT to set server.port=9999, got %d", cfg.Server.Port)
+	}
+	origins := cfg.Server.CORSOrigins
+	if len(origins) != 2 || origins[0] != "http://a" || origins[1] != "http://b" {
+		t.Fatalf("expected comma-separated env to fill cors_origins, got %#v", origins)
+	}
+}
+
+type serverConfig struct {
+	Port        int      `config:"port"`
+	CORSOrigins []string `config:"cors_origins"`
+}
+
+func TestConfigEnvSectionApplied(t *testing.T) {
+	t.Setenv("APP_SERVER_PORT", "7000")
+
+	cfg, err := kernel.LoadConfig[serverConfig]("server", config.WithEnv("APP_"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 7000 {
+		t.Fatalf("expected APP_SERVER_PORT to bind to section server, got %d", cfg.Port)
+	}
+}
+
+type yamlTagConfig struct {
+	ReadTimeoutSec int `yaml:"read_timeout_seconds"`
+}
+
+func TestFieldKeyUsesYAMLTag(t *testing.T) {
+	cfg, err := kernel.LoadConfig[yamlTagConfig]("", config.WithMap(map[string]any{
+		"read_timeout_seconds": 30,
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ReadTimeoutSec != 30 {
+		t.Fatalf("expected the yaml tag to drive binding, got %d", cfg.ReadTimeoutSec)
+	}
+}
+
+func TestConfigStrictRejectsUnknownKeys(t *testing.T) {
+	_, err := kernel.LoadConfig[yamlTagConfig]("", config.WithMap(map[string]any{
+		"read_timeout_seconds": 30,
+		"read_timeout_sec":     5, // typo that would otherwise be dropped
+	}), config.WithStrict)
+	if err == nil {
+		t.Fatal("expected WithStrict to reject an unmapped key")
+	}
+	if !strings.Contains(err.Error(), "read_timeout_sec") {
+		t.Fatalf("expected the offending key in the error, got %v", err)
+	}
+}
+
+func TestConfigStrictAllowsFreeFormMaps(t *testing.T) {
+	type withExtra struct {
+		Extra map[string]any `config:"extra"`
+	}
+	_, err := kernel.LoadConfig[withExtra]("", config.WithMap(map[string]any{
+		"extra": map[string]any{"anything": 1},
+	}), config.WithStrict)
+	if err != nil {
+		t.Fatalf("map fields must accept arbitrary keys: %v", err)
+	}
+}
+
+func TestConfigOptionalFile(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing.yaml")
+
+	if _, err := kernel.LoadConfig[AppConfig]("app", config.WithFile(missing)); err == nil {
+		t.Fatal("expected WithFile to fail on a missing file")
+	}
+
+	cfg, err := kernel.LoadConfig[AppConfig]("app",
+		config.WithOptionalFile(missing),
+		config.WithDefaults(func(c *AppConfig) { c.Port = 1234 }),
+	)
+	if err != nil {
+		t.Fatalf("WithOptionalFile must tolerate a missing file: %v", err)
+	}
+	if cfg.Port != 1234 {
+		t.Fatalf("expected defaults to survive a skipped file, got %d", cfg.Port)
+	}
+}
+
+func TestConfigFlagKeyMapping(t *testing.T) {
+	fs := flag.NewFlagSet("cli", flag.ContinueOnError)
+	fs.Int("port", 0, "")
+	if err := fs.Set("port", "8080"); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := kernel.LoadConfig[AppConfig]("app", config.WithFlag(fs, func(name string) string {
+		if name == "port" {
+			return "app.port"
+		}
+		return name
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Port != 8080 {
+		t.Fatalf("expected the flag mapping to reach app.port, got %d", cfg.Port)
+	}
+}
+
+// ---------- config hooks: normalize / validate ----------
+
+type hookConfig struct {
+	Addr string `config:"addr"`
+	Max  int    `config:"max"`
+}
+
+func TestConfigNormalizeAndValidate(t *testing.T) {
+	normalize := config.WithNormalize(func(c *hookConfig) error {
+		if c.Addr == "" {
+			c.Addr = "fallback:80"
+		}
+		return nil
+	})
+	validate := config.WithValidate(func(c *hookConfig) error {
+		if c.Max <= 0 {
+			return errors.New("max must be positive")
+		}
+		return nil
+	})
+
+	cfg, err := kernel.LoadConfig[hookConfig]("",
+		config.WithMap(map[string]any{"addr": "", "max": 5}), normalize, validate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Addr != "fallback:80" || cfg.Max != 5 {
+		t.Fatalf("unexpected normalized config: %+v", cfg)
+	}
+
+	_, err = kernel.LoadConfig[hookConfig]("",
+		config.WithMap(map[string]any{"max": 0}), normalize, validate)
+	if err == nil || !strings.Contains(err.Error(), "max must be positive") {
+		t.Fatalf("expected the validator error to fail the build, got %v", err)
+	}
+}
+
+// ---------- shutdown / logger adoption / start rollback ----------
+
+type shutdownService struct {
+	ctrl    kernel.Shutdowner
+	started chan struct{}
+	stopped chan struct{}
+}
+
+func (s *shutdownService) Start(ctx context.Context) error { close(s.started); return nil }
+func (s *shutdownService) Stop(ctx context.Context) error  { close(s.stopped); return nil }
+
+func TestShutdownerStopsRun(t *testing.T) {
+	svc := &shutdownService{started: make(chan struct{}), stopped: make(chan struct{})}
+	b := kernel.New()
+	b.Provide[*shutdownService](func(ctrl kernel.Shutdowner) *shutdownService {
+		svc.ctrl = ctrl
+		return svc
+	})
+
+	app, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- app.Run(context.Background()) }()
+
+	select {
+	case <-svc.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run did not start the service")
+	}
+	svc.ctrl.Shutdown()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned error after Shutdown: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run did not return after Shutdown")
+	}
+	select {
+	case <-svc.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Shutdown did not stop the service")
+	}
+}
+
+func TestLoggerAdoptedFromProvider(t *testing.T) {
+	provided := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	b := kernel.New()
+	b.Config[AppConfig]("app")
+	b.Provide[*slog.Logger](func(c *kernel.Config[AppConfig]) *slog.Logger { return provided })
+
+	app, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Logger() != provided {
+		t.Fatal("expected the framework to adopt the user-provided *slog.Logger")
+	}
+	if app.MustGet[*slog.Logger]() != provided {
+		t.Fatal("expected the provided logger to be injected as-is")
+	}
+}
+
+func TestWithLoggerWinsOverProvider(t *testing.T) {
+	explicit := slog.New(slog.NewTextHandler(io.Discard, nil))
+	provided := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	b := kernel.New()
+	b.WithLogger(explicit)
+	b.Provide[*slog.Logger](provided)
+
+	app, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if app.Logger() != explicit {
+		t.Fatal("expected WithLogger to win over the provided singleton")
+	}
+}
+
+// errStartAfter depends on *serviceA, so it is always started after it and its
+// failure must roll serviceA back.
+type errStartAfter struct{ a *serviceA }
+
+func (errStartAfter) Start(ctx context.Context) error { return errors.New("start boom") }
+
+func TestStartRollsBackStartedServices(t *testing.T) {
+	rec := &orderRecorder{}
+	b := kernel.New()
+	b.Provide[*orderRecorder](rec)
+	b.Provide[*serviceA](func(r *orderRecorder) *serviceA { return &serviceA{r: r} })
+	b.Provide[*errStartAfter](func(a *serviceA) *errStartAfter { return &errStartAfter{a: a} })
+
+	app, err := b.Build()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := app.Start(context.Background()); err == nil {
+		t.Fatal("expected Start to fail")
+	}
+	if !slicesContains(rec.events, "stop:A") {
+		t.Fatalf("expected the already started service to be stopped, events=%v", rec.events)
+	}
+
+	// A later Stop must not stop it twice.
+	if err := app.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if n := countEvents(rec.events, "stop:A"); n != 1 {
+		t.Fatalf("expected exactly one stop:A, got %d (%v)", n, rec.events)
+	}
+}
+
+func slicesContains(events []string, want string) bool {
+	return countEvents(events, want) > 0
+}
+
+func countEvents(events []string, want string) int {
+	n := 0
+	for _, e := range events {
+		if e == want {
+			n++
+		}
+	}
+	return n
+}

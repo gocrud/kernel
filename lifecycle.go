@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"io"
+	"sync"
 )
 
 // Starter is implemented by singletons that need an explicit startup phase.
@@ -20,17 +21,31 @@ type Stopper interface {
 	Stop(ctx context.Context) error
 }
 
-// stopper unifies Stopper and WithClose-marked io.Closer singletons so
-// both kinds are stopped in a single reverse-ordered list.
-type stopper struct {
-	val any
+// lifecycleEntry pairs the start and stop hooks of one built singleton,
+// preserving construction order.
+type lifecycleEntry struct {
+	start Starter  // nil when the singleton is not a Starter
+	stop  *stopper // nil when the singleton has nothing to release
 }
 
-func (s stopper) stop(ctx context.Context) error {
-	if st, ok := s.val.(Stopper); ok {
-		return st.Stop(ctx)
-	}
-	return s.val.(io.Closer).Close()
+// stopper wraps a Stopper or a WithClose-marked io.Closer. It runs at most
+// once, so an aborted Start rolling back and a later Stop cannot close the same
+// service twice.
+type stopper struct {
+	val  any
+	once sync.Once
+	err  error
+}
+
+func (s *stopper) stopOnce(ctx context.Context) error {
+	s.once.Do(func() {
+		if st, ok := s.val.(Stopper); ok {
+			s.err = st.Stop(ctx)
+			return
+		}
+		s.err = s.val.(io.Closer).Close()
+	})
+	return s.err
 }
 
 // ProvideSpec is the mutable specification that ProvideOption.Apply customizes.

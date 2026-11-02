@@ -15,7 +15,8 @@
 | `ProvideKeyed[T]` + `GetKeyed` | 具名服务：同一类型按 key 区分多个实现 |
 | `*Config[T]` | 静态配置包装（`b.Config[T]` / `Configure[T]` / `LoadConfig[T]` 产出） |
 | `*ConfigMonitor[T]` | 动态配置（`WithReloadable` / `ConfigureMonitor[T]` 产出） |
-| `kernel/config` 包 | 内置配置选项：`config.WithDefaults` / `config.WithFile` / `config.WithMap` / `config.WithEnv` / `config.WithFlag` / `config.WithSource` / `config.WithReloadable` / `config.WithOnReloadError` |
+| `Shutdowner` / `app.Shutdown()` | 请求优雅退出的注入句柄，业务单例可在运行中触发 `Run` 收尾 |
+| `kernel/config` 包 | 内置配置选项：`config.WithDefaults` / `config.WithFile` / `config.WithOptionalFile` / `config.WithMap` / `config.WithEnv` / `config.WithFlag` / `config.WithSource` / `config.WithStrict` / `config.WithNormalize` / `config.WithValidate` / `config.WithReloadable` / `config.WithOnReloadError` |
 | `Starter` / `Stopper` / `io.Closer`（需 `WithClose`） | 生命周期钩子，`App.Start`/`Stop` 统一驱动 |
 | `Extension` + `b.Extend(...)` | 第三方/业务代码编写可复用注册扩展的约定 |
 
@@ -178,11 +179,25 @@ func main() {
 
 - **调用顺序**：`App.Start` 按**构造顺序**调用所有 `Starter`；`App.Stop` 按**构造逆序**关闭所有 `Stopper` 与 `WithClose` 标记的 `io.Closer`（依赖方先于被依赖方停，避免先关掉底层的 DB 连接池）。同时实现 `Stopper` 与 `io.Closer` 时只调 `Stop`（`Close` 被忽略）。
 - **一键优雅退出**：`app.RunUntilSignal()` = 等待 SIGINT/SIGTERM → 15 秒超时优雅关闭（关闭进行中再收到一次信号则立即强制退出）；需要自定义取消源时用 `app.Run(ctx)`（K8s、测试、自定义信号集场景）。两者只是 `Start`/`Stop` 的编排，与手动路径幂等兼容；`Run` 返回后 App 不可复用。
+- **服务内部触发退出**：`kernel.Shutdowner` 由框架自动注册，任何单例把它声明为构造参数即可在运行中请求退出（如 HTTP `POST /shutdown`）；它只是关闭一个内部信号，`Run`/`RunUntilSignal` 醒来后照常走 15 秒超时的 `Stop`。App 外部则可调 `app.Shutdown()`。重复调用与并发调用安全。
 - **`io.Closer` 默认被忽略**：`Close() error` 是 Go 生态最泛滥的签名，嵌入 `*sql.DB`/`*os.File` 会无意满足该接口，因此只有注册时显式声明 `kernel.WithClose()` 的单例才会在 `Stop` 时被 `Close`；`Stopper` 始终自动识别（其签名足够特异，不易误伤）。
-- **失败语义**：`Start` 在第一个失败的 `Start` 处停止，后续服务不再启动，错误包装了失败服务的类型；`Stop` 会尝试关闭**每一个**服务，所有错误经 `errors.Join` 聚合后一并返回。
+- **失败语义**：`Start` 在第一个失败的 `Start` 处停止，后续服务不再启动，并且**已启动的服务按逆序回滚**（同样受 15 秒关闭超时约束），启动错误与回滚错误一并返回；`Run` 在启动失败时还会调用 `Stop` 释放 watcher 与 `WithClose` 资源。`Stop` 会尝试关闭**每一个**服务，所有错误经 `errors.Join` 聚合后一并返回。
 - **幂等**：`Start`/`Stop` 重复调用安全，只有第一次生效；`app.Close()` 等价于 `app.Stop(context.Background())`，App 本身满足 `io.Closer`。
 - WithReloadable 配置的 watcher 会在 `Stop` 时**先于服务**一并停止。
 - 未实现任何生命周期接口的服务不受影响，`Start`/`Stop` 都不会碰它们。
+
+服务内部触发退出（如 sidecar 的 `POST /shutdown`）：
+
+```go
+type Sidecar struct{ shutdown kernel.Shutdowner }
+
+func NewSidecar(ctrl kernel.Shutdowner) *Sidecar { return &Sidecar{shutdown: ctrl} }
+
+func (s *Sidecar) HandleShutdown(w http.ResponseWriter, _ *http.Request) {
+    s.shutdown.Shutdown() // Run/RunUntilSignal 醒来后走 15 秒超时的 Stop
+    w.WriteHeader(http.StatusAccepted)
+}
+```
 
 ---
 
@@ -230,8 +245,12 @@ import (
 b.Config[AppConfig]("app",                     // 类型 + section 一次指定
     config.WithDefaults(func(c *AppConfig) { c.Port = 8080 }), // 强类型默认值（最低优先级）
     config.WithFile("./config/app.yaml"),          // .json/.yaml/.yml/.toml 自动识别
-    config.WithEnv("APP_"),                        // APP_PORT → app.port
+    config.WithOptionalFile("./config/local.yaml"), // 可选：文件不存在则跳过
+    config.WithEnv("APP_"),                        // APP_SERVER_PORT → server.port
     config.WithFlag(flag.CommandLine),             // 已设置的 flag
+    config.WithValidate(func(c *AppConfig) error { // 合并后的跨字段校验
+        return nil
+    }),
 )
 
 app, _ := b.Build()
@@ -245,13 +264,18 @@ fmt.Println(cfg.Value.Port)
   | 选项 | 说明 |
   | --- | --- |
   | `config.WithDefaults(func(*T)...)` | 强类型默认值；源未提供的 key 保留默认 |
-  | `config.WithFile(path)` | 按扩展名选 codec（JSON/YAML/TOML） |
+  | `config.WithFile(path)` | 按扩展名选 codec（JSON/YAML/TOML）；文件不存在则报错 |
+  | `config.WithOptionalFile(path)` | 同 `WithFile`，但文件不存在时视为无值（可选覆盖文件场景） |
   | `config.WithMap(map[string]any)` | 内存补充值 |
-  | `config.WithEnv(prefix)` | 环境变量，`APP_PORT` → `app.port`；prefix 只过滤不参与映射 |
-  | `config.WithFlag(fs)` | 已设置 flag 的值，flag 名即 key（可含 `.`） |
+  | `config.WithEnv(prefix)` | 环境变量；prefix 只过滤并在映射前**剥除** |
+  | `config.WithFlag(fs, keyFor...)` | 已设置 flag 的值；flag 名即 key（可含 `.`），可传 `keyFor` 把短名映射为路径 |
   | `config.WithSource(src)` | 任意自定义源（实现 `kernel.Source`；再实现 `kernel.WatchSource` 即可支持推送重载） |
+  | `config.WithStrict` | 源里出现任何未被字段绑定的 key 即报错（抓拼写错误） |
+  | `config.WithNormalize(func(*T) error...)` | 合并绑定后的归一化钩子（空串回退默认值、修剪后缀等），按注册顺序执行 |
+  | `config.WithValidate(func(*T) error...)` | 归一化之后执行的校验钩子（跨字段一致性等） |
 
-- **绑定规则**：嵌套 struct / map / slice / 标量；字段 tag 优先级 `config:"app.port"` → `json` → 字段名 snake_case；字符串→int/bool/Duration 等转换统一在绑定层完成（所以 YAML 里的 `int` 与 env 里的字符串都能绑定到同一字段）；错误信息带完整 key 路径。
+- **环境变量命名**：prefix 只负责筛选，映射前先 `TrimPrefix`；随后 `__` 表示**字面下划线**、单个 `_` 表示层级分隔。因此 `APP_SERVER_PORT` → `server.port`，`APP_SERVER_CORS__ORIGINS` → `server.cors_origins`（对应 `config:"cors_origins"`）。env 值一律是字符串，slice 字段用逗号分隔（`http://a,http://b`）；逗号拆分对 YAML/TOML 里的字符串同样生效。
+- **绑定规则**：嵌套 struct / map / slice / 标量；字段 tag 优先级 `config:"app.port"` → `yaml` → `json` → 字段名 snake_case；字符串→int/bool/Duration 等转换统一在绑定层完成（所以 YAML 里的 `int` 与 env 里的字符串都能绑定到同一字段）；错误信息带完整 key 路径。`config.WithStrict` 下未命中字段的 key（如 `read_timeout_sec` 与 `read_timeout_seconds` 拼错）会让 `Build()` 失败，`map`/`any` 字段则天然接受任意 key。
 - **多文件/多源不冲突**：合并是确定性的 last-wins；文件删掉的 key 重载后即消失；同名 key 结构冲突（一处 map、一处标量）或转换失败在 `Build()` 时报 `*kernel.ConfigError`。
 - 同一个文件可以被多个 `Config` 绑定不同 section；同一个 section 也可以绑定到不同的 struct。
 - **脱离 DI 使用**：`kernel.LoadConfig[T](section, opts...) (*T, error)` 一次性静态加载并绑定。
@@ -280,8 +304,7 @@ defer cancel()
 ```
 
 - `WithReloadable` 是**默认关闭的可选项**：不加时 `b.Config[T]` 只注册静态 `*Config[T]`，零后台开销。
-- 开启后额外注册 `*ConfigMonitor[T]`（初值与静态一致）：
-  - **文件源**用 fsnotify 监控（watch 父目录，兼容 vim/sed -i 的原子替换保存），debounce 合并连续事件；
+- 开启后额外注册 `*ConfigMonitor[T]`（初值与静态一致）：  - **文件源**用 fsnotify 监控（watch 父目录，兼容 vim/sed -i 的原子替换保存），debounce 合并连续事件；
   - 实现 `WatchSource` 的源走推送（核心不内建此类源，第三方可实现后经 `config.WithSource` 接入）。
 - 重载失败**保留旧值**，错误走 slog（Error 级）+ 可选 `WithOnReloadError`。
 - watcher 在 `Build()` 成功后自动启动，随 App `Stop`/`Close` 停止。
@@ -487,6 +510,6 @@ func main() {
 ### 17. 已知限制
 
 - 只支持 Singleton：没有 Scoped/Transient；"每次请求一份"由业务代码在 Singleton 之上自行创建。
-- 构造函数不能拿到 App 本身：动态解析统一通过注入 `Provider[T]` / `Keyed[T]` 完成，keyed 依赖无法按编译期 key 注入（Go 泛型不接受值参数；编译期 marker 类型方案列 future）。
+- 构造函数不能拿到 App 本身：动态解析统一通过注入 `Provider[T]` / `Keyed[T]` 完成，keyed 依赖无法按编译期 key 注入（Go 泛型不接受值参数；编译期 marker 类型方案列 future）。需要主动请求退出时注入 `kernel.Shutdowner`（或从外部调 `app.Shutdown()`），这是唯一暴露给单例的控制句柄。
 - 文件监控依赖 fsnotify；Windows/Linux/macOS 均支持，NFS 等不产生文件事件的场景不保证实时。
 - 配置源仅内建 file/env/flag/map（选项函数位于 `kernel/config` 包）；其他源请实现 `kernel.Source`（可选的 `kernel.WatchSource`）经 `config.WithSource` 接入。

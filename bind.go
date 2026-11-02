@@ -139,16 +139,70 @@ func fillStruct(dst reflect.Value, m map[string]any, path string) error {
 	return nil
 }
 
-// fieldKey returns the binding key of a struct field: `config` tag first,
-// then `json` tag, then the snake_cased field name.
-func fieldKey(f reflect.StructField) string {
-	if tag := f.Tag.Get("config"); tag != "" {
-		if k, _, _ := strings.Cut(tag, ","); k != "" {
-			return k
+// unboundKeys reports the sorted, dotted paths of source keys that do not map
+// to any field of t. It backs the strict binding mode, where a typo such as
+// "prot" instead of "port" would otherwise be dropped silently. Free-form
+// targets (maps, interfaces) accept every key and are never reported.
+func unboundKeys(t reflect.Type, m map[string]any, path string) []string {
+	var out []string
+	collectUnbound(t, m, path, &out)
+	sort.Strings(out)
+	return out
+}
+
+func collectUnbound(t reflect.Type, m map[string]any, path string, out *[]string) {
+	for t.Kind() == reflect.Ptr {
+		t = t.Elem()
+	}
+	switch t.Kind() {
+	case reflect.Map, reflect.Interface:
+		return // free-form: every key is accepted
+	case reflect.Struct:
+		byKey := make(map[string]reflect.StructField, t.NumField())
+		for i := 0; i < t.NumField(); i++ {
+			f := t.Field(i)
+			if f.PkgPath != "" { // unexported
+				continue
+			}
+			if k := fieldKey(f); k != "-" {
+				byKey[k] = f
+			}
+		}
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			f, ok := byKey[k]
+			if !ok {
+				*out = append(*out, joinPath(path, k))
+				continue
+			}
+			if sub, ok := m[k].(map[string]any); ok {
+				collectUnbound(f.Type, sub, joinPath(path, k), out)
+			}
 		}
 	}
-	if tag := f.Tag.Get("json"); tag != "" {
-		if k, _, _ := strings.Cut(tag, ","); k != "" {
+}
+
+// joinPath appends key to a dotted path, tolerating a root (empty) path.
+func joinPath(path, key string) string {
+	if path == "" {
+		return key
+	}
+	return path + "." + key
+}
+
+// fieldKey returns the binding key of a struct field: `config` tag first,
+// then `yaml`, then `json`, then the snake_cased field name.
+func fieldKey(f reflect.StructField) string {
+	for _, tag := range []string{"config", "yaml", "json"} {
+		raw := f.Tag.Get(tag)
+		if raw == "" {
+			continue
+		}
+		if k, _, _ := strings.Cut(raw, ","); k != "" {
 			return k
 		}
 	}
@@ -249,6 +303,11 @@ func convertTo(t reflect.Type, src any) (reflect.Value, error) {
 		out.SetFloat(f)
 		return out, nil
 	case reflect.Slice:
+		if s, ok := src.(string); ok {
+			// Scalars from env vars and flags can only express lists as a
+			// comma-separated string.
+			return convertStringToSlice(t, s)
+		}
 		av, ok := src.([]any)
 		if !ok {
 			return reflect.Value{}, fmt.Errorf("expected array, got %T", src)
@@ -289,6 +348,29 @@ func convertTo(t reflect.Type, src any) (reflect.Value, error) {
 		return pv.Elem(), nil
 	}
 	return reflect.Value{}, fmt.Errorf("cannot convert %T to %s", src, t)
+}
+
+// convertStringToSlice converts a comma-separated string into a slice: env
+// variables and flags only carry scalars, so "a,b" becomes ["a","b"], and an
+// empty (or blank) string becomes an empty slice. []byte targets receive the
+// raw bytes instead of being split.
+func convertStringToSlice(t reflect.Type, s string) (reflect.Value, error) {
+	if t.Elem().Kind() == reflect.Uint8 {
+		return reflect.ValueOf([]byte(s)).Convert(t), nil
+	}
+	if strings.TrimSpace(s) == "" {
+		return reflect.MakeSlice(t, 0, 0), nil
+	}
+	parts := strings.Split(s, ",")
+	out := reflect.MakeSlice(t, len(parts), len(parts))
+	for i, p := range parts {
+		ev, err := convertTo(t.Elem(), strings.TrimSpace(p))
+		if err != nil {
+			return reflect.Value{}, fmt.Errorf("[%d]: %w", i, err)
+		}
+		out.Index(i).Set(ev)
+	}
+	return out, nil
 }
 
 func toBool(src any) (bool, error) {

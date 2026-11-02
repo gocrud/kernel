@@ -2,6 +2,7 @@ package kernel
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/signal"
 	"syscall"
@@ -14,16 +15,23 @@ import (
 // default signal behavior after signal.NotifyContext deregisters).
 const defaultShutdownTimeout = 15 * time.Second
 
-// Run starts every Starter singleton, blocks until ctx is canceled, then
-// stops the app within defaultShutdownTimeout. It is the orchestration
-// layer over Start and Stop: Start failures are returned immediately, a
-// graceful shutdown returns nil, and Stop failures are returned as an
+// Run starts every Starter singleton, blocks until ctx is canceled or a
+// singleton calls Shutdowner.Shutdown, then stops the app within
+// defaultShutdownTimeout. It is the orchestration layer over Start and Stop:
+// Start failures are returned after rolling the started services back and
+// releasing everything Build allocated, and Stop failures are returned as an
 // errors.Join aggregate. The app cannot be reused after Run returns.
 func (app *App) Run(ctx context.Context) error {
 	if err := app.Start(context.Background()); err != nil {
-		return err
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
+		defer cancel()
+		return errors.Join(err, app.Stop(shutdownCtx))
 	}
-	<-ctx.Done()
+
+	select {
+	case <-ctx.Done():
+	case <-app.shutdown:
+	}
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), defaultShutdownTimeout)
 	defer cancel()
@@ -31,8 +39,9 @@ func (app *App) Run(ctx context.Context) error {
 }
 
 // RunUntilSignal is Run driven by OS signals: it waits for the given signals
-// (default os.Interrupt and syscall.SIGTERM) and then shuts the app down
-// gracefully. A second signal during shutdown forces immediate termination.
+// (default os.Interrupt and syscall.SIGTERM) or a Shutdowner.Shutdown request
+// and then shuts the app down gracefully. A second signal during shutdown
+// forces immediate termination.
 func (app *App) RunUntilSignal(signals ...os.Signal) error {
 	if len(signals) == 0 {
 		signals = []os.Signal{os.Interrupt, syscall.SIGTERM}

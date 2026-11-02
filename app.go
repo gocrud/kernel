@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"log/slog"
 	"reflect"
-	"slices"
 	"sync"
 )
 
@@ -23,13 +22,17 @@ type App struct {
 	keyedIndex   map[reflect.Type]map[any]int
 	keyedIndices map[reflect.Type]map[any][]int
 
-	stoppables []stopper // construction order; Stop disposes in reverse
-	startables []Starter // construction order; Start invokes in order
+	lifecycle []*lifecycleEntry // construction order; Start forward, Stop backward
 
 	stopOnce  sync.Once
 	stopErr   error
 	startOnce sync.Once
 	startErr  error
+
+	// shutdown is closed by Shutdown to wake up Run; shutdownOnce makes the
+	// request idempotent.
+	shutdown     chan struct{}
+	shutdownOnce sync.Once
 
 	watchers []*reloadWatcher // Reloadable config watchers, stopped by Stop/Close
 
@@ -45,18 +48,45 @@ func (app *App) Logger() *slog.Logger {
 	return app.logger
 }
 
-// Start invokes Start on every Starter singleton in construction order.
+// Start invokes Start on every Starter singleton in construction order. When a
+// Starter fails, the services that were already started are stopped again in
+// reverse order (bounded by the shutdown timeout) and both errors are joined.
 // Idempotent: only the first call actually starts anything.
 func (app *App) Start(ctx context.Context) error {
 	app.startOnce.Do(func() {
-		for _, s := range app.startables {
-			if err := s.Start(ctx); err != nil {
-				app.startErr = fmt.Errorf("kernel: starting %T: %w", s, err)
+		for i, e := range app.lifecycle {
+			if e.start == nil {
+				continue
+			}
+			if err := e.start.Start(ctx); err != nil {
+				app.startErr = fmt.Errorf("kernel: starting %T: %w", e.start, err)
+				if rerr := app.rollbackStart(ctx, i); rerr != nil {
+					app.startErr = errors.Join(app.startErr, rerr)
+				}
 				return
 			}
 		}
 	})
 	return app.startErr
+}
+
+// rollbackStart stops the services that were already started when the Starter
+// at index upTo failed, in reverse start order.
+func (app *App) rollbackStart(ctx context.Context, upTo int) error {
+	rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultShutdownTimeout)
+	defer cancel()
+
+	var errs []error
+	for i := upTo - 1; i >= 0; i-- {
+		s := app.lifecycle[i].stop
+		if s == nil {
+			continue
+		}
+		if err := s.stopOnce(rollbackCtx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Stop stops every singleton that implements Stopper, plus every WithClose-marked
@@ -68,8 +98,12 @@ func (app *App) Stop(ctx context.Context) error {
 			w.stop()
 		}
 		var errs []error
-		for _, v := range slices.Backward(app.stoppables) {
-			if err := v.stop(ctx); err != nil {
+		for i := len(app.lifecycle) - 1; i >= 0; i-- {
+			s := app.lifecycle[i].stop
+			if s == nil {
+				continue
+			}
+			if err := s.stopOnce(ctx); err != nil {
 				errs = append(errs, err)
 			}
 		}

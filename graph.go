@@ -162,6 +162,18 @@ func (b *AppBuilder) Build() (*App, error) {
 		g.typeIndices[slogT] = append(g.typeIndices[slogT], idx)
 	}
 
+	// Shutdowner is auto-registered so any singleton can ask the app to stop.
+	// The App it drives does not exist yet, so the control is wired after Build
+	// has assembled it.
+	shutdownerT := reflect.TypeFor[Shutdowner]()
+	var control *appControl
+	if !b.isRegistered(shutdownerT) {
+		control = &appControl{}
+		idx := g.appendEntry(&descriptor{serviceType: shutdownerT, isInstance: true, instance: control})
+		g.typeIndex[shutdownerT] = idx
+		g.typeIndices[shutdownerT] = append(g.typeIndices[shutdownerT], idx)
+	}
+
 	// Index the static dependency edges declared by parameter types.
 	for _, d := range g.entries {
 		switch {
@@ -208,6 +220,10 @@ func (b *AppBuilder) Build() (*App, error) {
 		keyedIndices: g.keyedIndices,
 		watchers:     g.watchers,
 		logger:       b.loggerOrDefault(),
+		shutdown:     make(chan struct{}),
+	}
+	if control != nil {
+		control.app = app
 	}
 
 	for _, idx := range order {
@@ -249,7 +265,18 @@ func (b *AppBuilder) Build() (*App, error) {
 		registerLifecycle(app, d)
 	}
 
+	// Adopt a *slog.Logger the user provided (typically built from config) as
+	// the framework logger, unless WithLogger was called explicitly. Diagnostics
+	// and reload errors emitted from now on use it.
+	if b.logger == nil {
+		if idx, ok := g.typeIndex[slogT]; ok {
+			if l, ok := g.entries[idx].singletonVal.(*slog.Logger); ok && l != nil {
+				app.logger = l
+			}
+		}
+	}
 	for _, w := range g.watchers {
+		w.logger = app.Logger()
 		w.start()
 	}
 	return app, nil
@@ -257,16 +284,18 @@ func (b *AppBuilder) Build() (*App, error) {
 
 func registerLifecycle(app *App, d *descriptor) {
 	v := d.singletonVal
+	e := &lifecycleEntry{}
 	if s, ok := v.(Starter); ok {
-		app.startables = append(app.startables, s)
+		e.start = s
 	}
 	if _, ok := v.(Stopper); ok {
-		app.stoppables = append(app.stoppables, stopper{val: v})
-		return
-	}
-	if d.closeOnStop {
+		e.stop = &stopper{val: v}
+	} else if d.closeOnStop {
 		if _, ok := v.(io.Closer); ok {
-			app.stoppables = append(app.stoppables, stopper{val: v})
+			e.stop = &stopper{val: v}
 		}
+	}
+	if e.start != nil || e.stop != nil {
+		app.lifecycle = append(app.lifecycle, e)
 	}
 }
